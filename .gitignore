@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+ENV/
+env/
+.cache/
+.mypy_cache/
+.pytype/
+.pytest_cache/
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+
+# Data/outputs/secrets
+outputs/
+data.csv
+api_keys.txt
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Logs
+logs/

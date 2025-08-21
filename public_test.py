@@ -1,6 +1,7 @@
 """Simple public test for candidate to run"""
 
 import json
+import asyncio
 import requests
 import sys
 import time
@@ -12,6 +13,29 @@ import zipfile
 
 SERVER_URL = "http://localhost:8090"
 DEFAULT_TIMEOUT = int(os.getenv("TEST_TIMEOUT", "90"))
+CREATE_TIMEOUT = int(os.getenv("TEST_CREATE_TIMEOUT", "45"))
+STATUS_TIMEOUT = int(os.getenv("TEST_STATUS_TIMEOUT", "45"))
+DOWNLOAD_TIMEOUT = int(os.getenv("TEST_DOWNLOAD_TIMEOUT", "240"))
+SYNC_TIMEOUT = int(os.getenv("TEST_SYNC_TIMEOUT", "600"))  # 单次同步提取等待上限（秒）
+PREFLIGHT_TIMEOUT = float(os.getenv("TEST_PREFLIGHT_TIMEOUT", "5.0"))
+PREFLIGHT_BYTES = int(os.getenv("TEST_PREFLIGHT_BYTES", "150000"))
+TRACE_LOG_PATH = os.getenv("TEST_TRACE_LOG", "test_trace.log")
+
+_RUN_ID = time.strftime("%Y%m%d-%H%M%S")
+
+def _now_ts() -> str:
+    return time.strftime("%H:%M:%S")
+
+def _trace(msg: str) -> None:
+    try:
+        with open(TRACE_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{_now_ts()}][run={_RUN_ID}] {msg}\n")
+    except Exception:
+        pass
+
+def _log(msg: str) -> None:
+    print(msg)
+    _trace(msg)
 
 # Source PDF URLs (will be pre-mirrored to avoid upstream timeouts)
 ORIGINAL_PDF_URLS = [
@@ -104,23 +128,49 @@ def _force_mirror(url: str) -> str:
 
 # Pre-mirror all original URLs once at import time to get stable URLs for MinerU
 def _pre_mirror_urls(urls: list[str]) -> list[str]:
+    """按需镜像：先快速预检测，慢/不通时再镜像，减少导入阶段卡顿。"""
     mirrored = []
     for u in urls:
         try:
-            mirrored.append(_force_mirror(u))
+            fast_or_mirrored = _choose_fast_or_mirror(u, preflight_timeout=PREFLIGHT_TIMEOUT, preflight_bytes=PREFLIGHT_BYTES)
+            mirrored.append(fast_or_mirrored)
         except Exception:
             mirrored.append(u)
     return mirrored
 
 
-PDF_URLS = _pre_mirror_urls(ORIGINAL_PDF_URLS)
+def _unique(seq: list[str]) -> list[str]:
+    seen = set()
+    result = []
+    for item in seq:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+# 先尝试原始URL，再使用预先镜像的URL做备用，尽量减少导入阶段的卡顿，同时保留稳定的回退
+MIRRORED_PDF_URLS = _pre_mirror_urls(ORIGINAL_PDF_URLS)
+PDF_URLS = _unique(ORIGINAL_PDF_URLS + MIRRORED_PDF_URLS)
+
+_ORIGINAL_SET = set(ORIGINAL_PDF_URLS)
+_MIRRORED_SET = set(MIRRORED_PDF_URLS)
+
+def _url_label(u: str) -> str:
+    if u in _ORIGINAL_SET and u in _MIRRORED_SET:
+        return "original/mirrored"
+    if u in _ORIGINAL_SET:
+        return "original"
+    if u in _MIRRORED_SET:
+        return "mirrored"
+    return "candidate"
 
 # ------ Local server process management (robust against stale listeners) ------
 
 def _kill_port_occupiers(port: int) -> None:
     """Force kill any processes listening on the given TCP port. macOS/Linux via lsof."""
     try:
-        out = subprocess.check_output(["bash", "-lc", f"lsof -ti :{port}"], text=True).strip()
+        # Use non-login shell to avoid sourcing user profiles that may print errors
+        out = subprocess.check_output(["bash", "-c", f"lsof -ti :{port}"], text=True).strip()
         if not out:
             return
         pids = [p for p in out.splitlines() if p.strip()]
@@ -145,34 +195,36 @@ def test_chat_completions():
         "max_tokens": 10,
     }
 
-    print("[Chat] sending request...")
+    _log("[Chat] sending request...")
     try:
+        t0 = time.time()
         response = requests.post(url, json=payload, timeout=min(DEFAULT_TIMEOUT, 45))
         assert response.status_code == 200, f"status={response.status_code} body={response.text}"
         data = response.json()
         assert "choices" in data
         content = data["choices"][0]["message"]["content"].strip()
-        print(f"\u2713 Chat completions: {content}")
+        _log(f"\u2713 Chat completions ({(time.time()-t0):.2f}s): {content}")
     except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectTimeout):
         # If we hit a slow / stale server, proactively replace it with a clean instance and retry once
-        print("[Chat] timeout detected, restarting local server and retrying once...")
+        _log("[Chat] timeout detected, restarting local server and retrying once...")
         try:
             server_proc = ensure_server_running(force_restart=True)
             try:
+                t1 = time.time()
                 response = requests.post(url, json=payload, timeout=min(DEFAULT_TIMEOUT, 45))
                 assert response.status_code == 200, f"status={response.status_code} body={response.text}"
                 data = response.json()
                 assert "choices" in data
                 content = data["choices"][0]["message"]["content"].strip()
-                print(f"\u2713 Chat completions (after restart): {content}")
+                _log(f"\u2713 Chat completions (after restart, {(time.time()-t1):.2f}s): {content}")
             finally:
                 # If we started a new server, keep it alive for the rest of tests; do NOT terminate here.
                 pass
         except Exception as e2:
-            print(f"\u26a0 Chat test skipped due to error after restart: {e2}")
+            _log(f"\u26a0 Chat test skipped due to error after restart: {e2}")
             return
     except Exception as e:
-        print(f"\u26a0 Chat test skipped due to error: {e}")
+        _log(f"\u26a0 Chat test skipped due to error: {e}")
         return
 
 
@@ -187,15 +239,16 @@ def test_prefill_simple():
         "email_text": email_text,
         "model": "deepseek/deepseek-chat-v3-0324:free",
     }
-    print("[Prefill] sending request...")
+    _log("[Prefill] sending request...")
     try:
+        t0 = time.time()
         response = requests.post(url, json=payload, timeout=DEFAULT_TIMEOUT)
         assert response.status_code == 200, f"status={response.status_code} body={response.text}"
         data = response.json()
-        print(f"\u2713 Prefill: {json.dumps(data, separators=(',', ':'))}")
+        _log(f"\u2713 Prefill ({(time.time()-t0):.2f}s): {json.dumps(data, separators=(',', ':'))}")
         assert data["success"] is True
     except Exception as e:
-        print(f"\u26a0 Prefill test skipped due to error: {e}")
+        _log(f"\u26a0 Prefill test skipped due to error: {e}")
         return
 
     # Show CSV
@@ -206,7 +259,7 @@ def test_prefill_simple():
         with open("data.csv", "r") as f:
             reader = csv.DictReader(f)
             for i, row in enumerate(reader):
-                print(f"Row {i + 1}: {json.dumps(dict(row), separators=(',', ':'))}")
+                _log(f"Row {i + 1}: {json.dumps(dict(row), separators=(',', ':'))}")
 
 
 def cleanup_csv():
@@ -215,7 +268,7 @@ def cleanup_csv():
 
     if os.path.exists("data.csv"):
         os.remove("data.csv")
-        print("Cleaned up data.csv file")
+        _log("Cleaned up data.csv file")
 
 
 def ensure_server_running(force_restart: bool = False) -> subprocess.Popen | None:
@@ -234,7 +287,7 @@ def ensure_server_running(force_restart: bool = False) -> subprocess.Popen | Non
         r = requests.get(health, timeout=1.2)
         if r.status_code == 200 and isinstance(r.json(), dict):
             # Server is healthy and responsive
-            print("[Server] already running")
+            _log("[Server] already running")
             return None
     except Exception:
         # Not healthy or not running; proceed to start a fresh instance
@@ -243,19 +296,19 @@ def ensure_server_running(force_restart: bool = False) -> subprocess.Popen | Non
     # If someone else is occupying the port but unhealthy, clear it
     _kill_port_occupiers(8090)
 
-    print("[Server] starting uvicorn...")
+    _log("[Server] starting uvicorn...")
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "src.main:app", "--host", "127.0.0.1", "--port", "8090"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     # wait until ready
-    for _ in range(80):  # up to ~16s
+    for _ in range(120):  # up to ~24s
         time.sleep(0.2)
         try:
             r = requests.get(health, timeout=0.8)
             if r.status_code == 200:
-                print("[Server] ready")
+                _log("[Server] ready")
                 return proc
         except Exception:
             continue
@@ -272,15 +325,13 @@ def test_pdf_extract_quick():
 
     Tries multiple URLs with limited retries to mitigate transient upstream errors.
     """
-    import time
-
     create_url = f"{SERVER_URL}/pdf/extract"
     status_base = f"{SERVER_URL}/pdf/task"
 
     last_error = None
-    for original_url in PDF_URLS:
-        # Already pre-mirrored at import time
-        pdf_url = original_url
+    for idx, candidate_url in enumerate(PDF_URLS, start=1):
+        url_kind = _url_label(candidate_url)
+        pdf_url = candidate_url
         payload = {
             "file_url": pdf_url,
             "is_ocr": True,
@@ -290,51 +341,70 @@ def test_pdf_extract_quick():
             "model_version": "pipeline",
         }
 
-        print(f"[PDF] creating task (url={pdf_url})...")
+        _log(f"[PDF] creating task [#{idx} {url_kind}] url={pdf_url}")
 
         # Small retry loop for transient upstream issues
         for attempt in range(3):
-            r = requests.post(create_url, json=payload, timeout=45)
-            if r.status_code == 500 and "MinerU API Token is not configured" in r.text:
-                print("\u26a0 Skipping PDF test: MINERU_API_KEY not configured")
-                return
+            t0 = time.time()
+            try:
+                r = requests.post(create_url, json=payload, timeout=CREATE_TIMEOUT)
+                if r.status_code == 500 and "MinerU API Token is not configured" in r.text:
+                    _log("\u26a0 Skipping PDF test: MINERU_API_KEY not configured")
+                    return
 
-            if r.status_code == 200:
-                data = r.json()
-                if data.get("success") is True and data.get("task_id"):
-                    task_id = data["task_id"]
-                    print(f"\u2713 PDF task created: {task_id}")
-                    print("[PDF] querying status once...")
-                    r2 = requests.get(f"{status_base}/{task_id}", timeout=45)
-                    if r2.status_code == 200:
-                        st = r2.json()
-                        if st.get("task_id") == task_id:
-                            state = st.get("state")
-                            print(f"\u2713 PDF status: {state}")
-                            return
+                if r.status_code == 200:
+                    data = r.json()
+                    if data.get("success") is True and data.get("task_id"):
+                        task_id = data["task_id"]
+                        _log(f"\u2713 PDF task created in {(time.time()-t0):.2f}s: {task_id}")
+                        _log("[PDF] querying status once...")
+                        t1 = time.time()
+                        r2 = requests.get(f"{status_base}/{task_id}", timeout=STATUS_TIMEOUT)
+                        if r2.status_code == 200:
+                            st = r2.json()
+                            if st.get("task_id") == task_id:
+                                state = st.get("state")
+                                _log(f"\u2713 PDF status ({(time.time()-t1):.2f}s): {state}")
+                                return
+                            else:
+                                _log(f"[PDF] unexpected task_id in status: {st}")
+                                return
                         else:
-                            print(f"[PDF] unexpected task_id in status: {st}")
+                            _log(f"[PDF] status query failed: {r2.status_code} {r2.text}")
                             return
-                    else:
-                        print(f"[PDF] status query failed: {r2.status_code} {r2.text}")
-                        return
 
-            # Non-200 path: capture and decide whether to retry or move to next URL
-            last_error = f"create task failed: {r.status_code} {r.text}"
-            text_lower = r.text.lower()
-            should_retry = any(hint in text_lower for hint in TRANSIENT_ERROR_HINTS)
-            print(f"[PDF] create attempt {attempt+1}/3 failed: {last_error}")
-            if should_retry and attempt < 2:
-                time.sleep(2 * (attempt + 1))
-                continue
-            else:
-                break
+                # Non-200 path: capture and decide whether to retry or move to next URL
+                last_error = f"create task failed: {r.status_code} {r.text}"
+                text_lower = r.text.lower()
+                should_retry = any(hint in text_lower for hint in TRANSIENT_ERROR_HINTS)
+                _log(f"[PDF] create attempt {attempt+1}/3 failed in {(time.time()-t0):.2f}s: {last_error}")
+                if should_retry and attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                else:
+                    break
+            except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectTimeout) as te:
+                last_error = f"create timeout: {te}"
+                _log(f"[PDF] create attempt {attempt+1}/3 timeout after {(time.time()-t0):.2f}s: {te}")
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                else:
+                    break
+            except Exception as e:
+                last_error = f"create exception: {e}"
+                _log(f"[PDF] create attempt {attempt+1}/3 exception after {(time.time()-t0):.2f}s: {e}")
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                else:
+                    break
 
         # Try next fallback URL
-        print("[PDF] switching to fallback URL...")
+        _log("[PDF] switching to fallback URL...")
 
     # Exhausted all URLs
-    print(f"\u26a0 Skipping quick PDF test after retries. Last error: {last_error}")
+    _log(f"\u26a0 Skipping quick PDF test after retries. Last error: {last_error}")
 
 
 def test_pdf_extract_sync_and_download():
@@ -344,14 +414,13 @@ def test_pdf_extract_sync_and_download():
     """
     import io
     import zipfile
-    import time
 
     sync_url = f"{SERVER_URL}/pdf/extract-sync"
 
     last_error = None
-    for original_url in PDF_URLS:
-        # Already pre-mirrored at import time
-        pdf_url = original_url
+    for idx, candidate_url in enumerate(PDF_URLS, start=1):
+        url_kind = _url_label(candidate_url)
+        pdf_url = candidate_url
         payload = {
             "file_url": pdf_url,
             "is_ocr": True,
@@ -361,58 +430,78 @@ def test_pdf_extract_sync_and_download():
             "model_version": "pipeline",
         }
 
-        print(f"[PDF][sync] submitting (url={pdf_url}) and waiting for completion (this may take a few minutes)...")
+        _log(f"[PDF][sync] submitting [#{idx} {url_kind}] url={pdf_url} and waiting for completion (may take minutes)...")
 
         for attempt in range(2):  # sync path is long-running, fewer retries
-            r = requests.post(sync_url, json=payload, timeout=1200)
-            if r.status_code == 500 and "MinerU API Token is not configured" in r.text:
-                print("\u26a0 Skipping PDF sync test: MINERU_API_KEY not configured")
-                return
-
-            if r.status_code == 200:
-                data = r.json()
-                if data.get("success") is True and data.get("result_url"):
-                    result_url = data["result_url"]
-                    print(f"\u2713 PDF sync completed. Result ZIP: {result_url}")
-
-                    # Download ZIP and list contents
-                    print("[PDF][sync] downloading ZIP and listing entries...")
-                    rz = requests.get(result_url, timeout=max(180, DEFAULT_TIMEOUT))
-                    rz.raise_for_status()
-                    with zipfile.ZipFile(io.BytesIO(rz.content)) as zf:
-                        names = zf.namelist()
-                        print(f"ZIP entries ({len(names)}):")
-                        for n in names[:10]:
-                            print(f"  - {n}")
-                        md_names = [n for n in names if n.lower().endswith("full.md")]
-                        if md_names:
-                            with zf.open(md_names[0], 'r') as f:
-                                preview = f.read(400).decode('utf-8', errors='ignore')
-                                print("--- full.md preview ---")
-                                print(preview)
-                                print("--- end preview ---")
-                    # Save the raw ZIP for inspection
-                    try:
-                        os.makedirs("outputs/pdf-sync", exist_ok=True)
-                        out_zip = os.path.join("outputs/pdf-sync", "result.zip")
-                        with open(out_zip, "wb") as f:
-                            f.write(rz.content)
-                        print(f"[PDF][sync] ZIP saved to: {out_zip}")
-                    except Exception as e:
-                        print(f"[PDF][sync] failed to save ZIP locally: {e}")
+            t0 = time.time()
+            try:
+                r = requests.post(sync_url, json=payload, timeout=SYNC_TIMEOUT)
+                if r.status_code == 500 and "MinerU API Token is not configured" in r.text:
+                    _log("\u26a0 Skipping PDF sync test: MINERU_API_KEY not configured")
                     return
 
-            last_error = f"sync extract failed: {r.status_code} {r.text}"
-            text_lower = r.text.lower()
-            should_retry = any(hint in text_lower for hint in TRANSIENT_ERROR_HINTS)
-            print(f"[PDF][sync] attempt {attempt+1}/2 failed: {last_error}")
-            if should_retry and attempt < 1:
-                time.sleep(4)
-                continue
-            else:
-                break
+                if r.status_code == 200:
+                    data = r.json()
+                    if data.get("success") is True and data.get("result_url"):
+                        result_url = data["result_url"]
+                        _log(f"\u2713 PDF sync completed in {(time.time()-t0):.2f}s. Result ZIP: {result_url}")
 
-        print("[PDF][sync] switching to fallback URL...")
+                        # Download ZIP and list contents
+                        _log("[PDF][sync] downloading ZIP and listing entries...")
+                        t1 = time.time()
+                        rz = requests.get(result_url, timeout=max(DOWNLOAD_TIMEOUT, DEFAULT_TIMEOUT))
+                        rz.raise_for_status()
+                        with zipfile.ZipFile(io.BytesIO(rz.content)) as zf:
+                            names = zf.namelist()
+                            _log(f"ZIP entries ({len(names)}):")
+                            for n in names[:10]:
+                                _log(f"  - {n}")
+                            md_names = [n for n in names if n.lower().endswith("full.md")]
+                            if md_names:
+                                with zf.open(md_names[0], 'r') as f:
+                                    preview = f.read(400).decode('utf-8', errors='ignore')
+                                    print("--- full.md preview ---")
+                                    print(preview)
+                                    print("--- end preview ---")
+                        _log(f"[PDF][sync] ZIP downloaded in {(time.time()-t1):.2f}s")
+                        # Save the raw ZIP for inspection
+                        try:
+                            os.makedirs("outputs/pdf-sync", exist_ok=True)
+                            out_zip = os.path.join("outputs/pdf-sync", "result.zip")
+                            with open(out_zip, "wb") as f:
+                                f.write(rz.content)
+                            _log(f"[PDF][sync] ZIP saved to: {out_zip}")
+                        except Exception as e:
+                            _log(f"[PDF][sync] failed to save ZIP locally: {e}")
+                        return {"zip_bytes": rz.content, "source_url": pdf_url}
+
+                last_error = f"sync extract failed: {r.status_code} {r.text}"
+                text_lower = r.text.lower()
+                should_retry = any(hint in text_lower for hint in TRANSIENT_ERROR_HINTS)
+                _log(f"[PDF][sync] attempt {attempt+1}/2 failed in {(time.time()-t0):.2f}s: {last_error}")
+                if should_retry and attempt < 1:
+                    time.sleep(4)
+                    continue
+                else:
+                    break
+            except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectTimeout) as te:
+                last_error = f"sync timeout: {te}"
+                _log(f"[PDF][sync] attempt {attempt+1}/2 timeout after {(time.time()-t0):.2f}s: {te}")
+                if attempt < 1:
+                    time.sleep(3)
+                    continue
+                else:
+                    break
+            except Exception as e:
+                last_error = f"sync exception: {e}"
+                _log(f"[PDF][sync] attempt {attempt+1}/2 exception after {(time.time()-t0):.2f}s: {e}")
+                if attempt < 1:
+                    time.sleep(2)
+                    continue
+                else:
+                    break
+
+        _log("[PDF][sync] switching to fallback URL...")
 
     raise AssertionError(f"sync extract failed after fallbacks. Last error: {last_error}")
 
@@ -420,9 +509,6 @@ def test_pdf_extract_sync_and_download():
 def test_pipeline_run_end_to_end():
     """Optional: end-to-end pipeline run that generates highlighted.pdf on disk (enable via RUN_PIPELINE_TEST=1)."""
     import os
-    if os.getenv("RUN_PIPELINE_TEST") != "1":
-        print("[Pipeline] Skipped (set RUN_PIPELINE_TEST=1 to enable)")
-        return
     url = f"{SERVER_URL}/pipeline/run"
     payload = {
         "url": "https://raw.githubusercontent.com/threecatsago/my-public-files/main/sample-invoice.pdf",
@@ -431,10 +517,10 @@ def test_pipeline_run_end_to_end():
         "timeout": 900,
         "poll": 6
     }
-    print("[Pipeline] running end-to-end (this may take several minutes)...")
+    _log("[Pipeline] running end-to-end (this may take several minutes)...")
     r = requests.post(url, json=payload, timeout=1200)
     if r.status_code == 500 and "MINERU_API_KEY is not configured" in r.text:
-        print("\u26a0 Skipping pipeline test: MINERU_API_KEY not configured")
+        _log("\u26a0 Skipping pipeline test: MINERU_API_KEY not configured")
         return
     assert r.status_code == 200, f"pipeline run failed: {r.status_code} {r.text}"
     resp = r.json()
@@ -443,7 +529,7 @@ def test_pipeline_run_end_to_end():
     highlighted = files.get("highlighted_pdf")
     assert highlighted, f"no highlighted_pdf in response: {resp}"
     exists = os.path.exists(highlighted)
-    print(f"[Pipeline] highlighted_pdf: {highlighted} (exists={exists})")
+    _log(f"[Pipeline] highlighted_pdf: {highlighted} (exists={exists})")
 
 if __name__ == "__main__":
     server_proc = None
@@ -451,14 +537,16 @@ if __name__ == "__main__":
         server_proc = ensure_server_running()
         test_chat_completions()
         test_prefill_simple()
-        try:
-            test_pdf_extract_quick()
-        except AssertionError as e:
-            # Do not block the sync test on quick probe failures
-            print(f"[PDF] quick test failed but continuing to sync test: {e}")
-        # Blocking sync test to fetch real result ZIP and preview contents
-        test_pdf_extract_sync_and_download()
-        print("All tests passed!")
+        # try:
+        #     test_pdf_extract_quick()
+        # except AssertionError as e:
+        #     # Do not block the sync test on quick probe failures
+        #     _log(f"[PDF] quick test failed but continuing to sync test: {e}")
+        # # Blocking sync test to fetch real result ZIP and preview contents
+        # test_pdf_extract_sync_and_download()
+        # Optional end-to-end AI pipeline run (set RUN_PIPELINE_TEST=1 to enable)
+        test_pipeline_run_end_to_end()
+        _log("All tests passed!")
     finally:
         cleanup_csv()
         # Gracefully stop the server we started

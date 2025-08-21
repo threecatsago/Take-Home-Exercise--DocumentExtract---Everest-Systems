@@ -1,4 +1,5 @@
 import json
+import asyncio
 import httpx
 from ..config import settings
 from .schemas import EMAIL_PREFILL_JSON_RESPONSE_FORMAT
@@ -29,6 +30,38 @@ class ExtractionError(Exception):
         self.message = message
         self.raw_response = raw_response
         super().__init__(self.message)
+
+
+REQUEST_TIMEOUT_PRIMARY = float(
+    __import__("os").getenv("PREFILL_PRIMARY_TIMEOUT", "25.0")
+)
+REQUEST_TIMEOUT_FALLBACK = float(
+    __import__("os").getenv("PREFILL_FALLBACK_TIMEOUT", "25.0")
+)
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
+
+async def _post_with_retry(http_client: httpx.AsyncClient, url: str, json_payload: dict, headers: dict, timeout_seconds: float) -> dict:
+    """Post with one quick retry on transient errors to reduce flakiness."""
+    attempt = 1
+    while attempt <= 2:
+        try:
+            resp = await http_client.post(url, json=json_payload, headers=headers, timeout=timeout_seconds)
+            resp.raise_for_status()
+            return resp.json()
+        except httpx.HTTPStatusError as e:
+            status = getattr(e.response, "status_code", None)
+            if status in RETRYABLE_STATUS and attempt == 1:
+                await asyncio.sleep(1.0)
+                attempt += 1
+                continue
+            raise
+        except (httpx.TimeoutException, httpx.RequestError):
+            if attempt == 1:
+                await asyncio.sleep(1.0)
+                attempt += 1
+                continue
+            raise
 
 
 async def extract_and_save_data(email_text: str, model: str, http_client: httpx.AsyncClient) -> None:
@@ -79,35 +112,30 @@ async def extract_and_save_data(email_text: str, model: str, http_client: httpx.
     # Prefer structured outputs on OpenRouter only; OpenAI path uses plain JSON parsing
     try:
         if is_openrouter:
+            # First try structured with a shorter timeout
             structured_payload = {**payload_base, "response_format": EXTRACTION_JSON_RESPONSE_FORMAT}
-            llm_response = await http_client.post(
-                target_url, json=structured_payload, headers=headers, timeout=45.0
-            )
-            llm_response.raise_for_status()
-            response_data = llm_response.json()
-            llm_output_content = response_data["choices"][0]["message"]["content"]
-            extracted_data = _parse_content_to_dict(llm_output_content)
+            try:
+                response_data = await _post_with_retry(
+                    http_client, target_url, structured_payload, headers, REQUEST_TIMEOUT_PRIMARY
+                )
+                llm_output_content = response_data["choices"][0]["message"]["content"]
+                extracted_data = _parse_content_to_dict(llm_output_content)
+            except Exception:
+                # Fallback quickly to plain JSON with its own timeout
+                response_data = await _post_with_retry(
+                    http_client, target_url, payload_base, headers, REQUEST_TIMEOUT_FALLBACK
+                )
+                llm_output_content = response_data["choices"][0]["message"]["content"]
+                extracted_data = _parse_content_to_dict(llm_output_content)
         else:
             # OpenAI path (no json_schema). Keep prompt strict and parse JSON substring.
-            llm_response = await http_client.post(
-                target_url, json=payload_base, headers=headers, timeout=45.0
+            response_data = await _post_with_retry(
+                http_client, target_url, payload_base, headers, REQUEST_TIMEOUT_PRIMARY
             )
-            llm_response.raise_for_status()
-            response_data = llm_response.json()
             llm_output_content = response_data["choices"][0]["message"]["content"]
             extracted_data = _parse_content_to_dict(llm_output_content)
-    except (httpx.RequestError, httpx.HTTPStatusError) as e:
-        # Fallback to plain call when structured fails on OpenRouter providers
-        try:
-            llm_response = await http_client.post(
-                target_url, json=payload_base, headers=headers, timeout=45.0
-            )
-            llm_response.raise_for_status()
-            response_data = llm_response.json()
-            llm_output_content = response_data["choices"][0]["message"]["content"]
-            extracted_data = _parse_content_to_dict(llm_output_content)
-        except Exception as inner_e:
-            raise ExtractionError(f"LLM API request failed: {inner_e}")
+    except Exception as inner_e:
+        raise ExtractionError(f"LLM API request failed: {inner_e}")
     except (KeyError, IndexError):
         raise ExtractionError("Failed to parse LLM response.")
 

@@ -1,3 +1,5 @@
+import os
+import asyncio
 import httpx
 from fastapi import APIRouter, Request, HTTPException
 
@@ -36,10 +38,27 @@ async def chat_completions(request: Request):
         headers["X-Title"] = "Simple AI Server"
 
     client: httpx.AsyncClient = request.app.state.http_client
+
+    retryable_status = {429, 500, 502, 503, 504}
+    timeout_seconds = float(os.getenv("CHAT_TIMEOUT", "30.0"))
+
+    async def _post_once():
+        resp = await client.post(target_url, json=body, headers=headers, timeout=timeout_seconds)
+        resp.raise_for_status()
+        return resp.json()
+
+    # One lightweight retry on transient errors
     try:
-        response = await client.post(target_url, json=body, headers=headers, timeout=60.0)
-        response.raise_for_status()
-        return response.json()
+        try:
+            return await _post_once()
+        except httpx.HTTPStatusError as e:
+            if getattr(e.response, "status_code", None) in retryable_status:
+                await asyncio.sleep(0.8)
+                return await _post_once()
+            raise
+        except (httpx.TimeoutException, httpx.RequestError):
+            await asyncio.sleep(0.8)
+            return await _post_once()
     except httpx.RequestError as e:
         raise HTTPException(status_code=502, detail=f"Error connecting to the downstream API: {e}")
     except httpx.HTTPStatusError as e:

@@ -48,7 +48,7 @@ Notes:
 ### 3) Run the server (localhost:8090)
 
 ```bash
-python -m uvicorn src.main:app --host 127.0.0.1 --port 8090
+uvicorn src.main:app --host 127.0.0.1 --port 8090
 ```
 
 Health check: `GET http://localhost:8090/` → `{ "status": "AI server is running" }`
